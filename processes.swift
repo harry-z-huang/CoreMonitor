@@ -43,6 +43,7 @@ final class ProcMonitor: ObservableObject {
     @Published var netGroups: [String] = []
     private var userNames: [uid_t: String] = [:]
     private var lastTime = Date()
+    private var publishTick = 0     // counts samples; rows publish gated to every 5th
     private var timer: Timer?
     private var busy = false   // main-thread only: skip a tick rather than queue up behind a slow sample
     private let q = DispatchQueue(label: "procmon", qos: .utility)
@@ -231,10 +232,18 @@ final class ProcMonitor: ObservableObject {
         prevDisk = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, ($0.diskReadTotal, $0.diskWriteTotal)) })
         let hadPrev = !prev.isEmpty
         prev = newPrev; prevGPU = gpu; prevNet = net
-        DispatchQueue.main.async {
-            self.rows = rows; self.unreadable = bad; if self.netGroups != groups { self.netGroups = groups }; self.threadCount = threads
-            if hadPrev { self.powerHist = Monitor.push(self.powerHist, watts) }
-            self.busy = false
+        // Reset busy immediately so sampling never skips a tick behind a slow publish.
+        DispatchQueue.main.async { self.busy = false }
+        // Throttle the full rows publish to every 5th tick (~10 s): each publish is a
+        // full SwiftUI redraw of the table + summary, the main CPU cost. Per-process
+        // deltas (CPU/disk/net/energy) are still computed on every 2 s tick, so each
+        // published row shows the latest computed delta — no loss of sampling fidelity.
+        publishTick += 1
+        if publishTick % 5 == 0 {
+            DispatchQueue.main.async {
+                self.rows = rows; self.unreadable = bad; if self.netGroups != groups { self.netGroups = groups }; self.threadCount = threads
+                if hadPrev { self.powerHist = Monitor.push(self.powerHist, watts) }
+            }
         }
     }
     private var prevDisk: [Int32: (Double, Double)] = [:]
