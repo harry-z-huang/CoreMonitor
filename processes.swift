@@ -113,7 +113,9 @@ final class ProcMonitor: ObservableObject {
                     }
                     if let self { self.netLock.lock(); self.netLatest = NetSnap(procs: procs, conns: conns); self.netLock.unlock() }
                 }
-                Thread.sleep(forTimeInterval: self?.visible == true ? 0.5 : 15)
+                // 2 s (not 0.5 s) between snapshots while the page is visible: the per-interface
+                // totals still accumulate, but fewer nettop launches per second means less CPU.
+                Thread.sleep(forTimeInterval: self?.visible == true ? 2 : 15)
             }
         }
     }

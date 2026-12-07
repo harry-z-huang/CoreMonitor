@@ -71,6 +71,8 @@ final class Monitor: ObservableObject {
     private var prevDisk: [String: (UInt64, UInt64)] = [:]
     private var prevNet: [String: (UInt64, UInt64)] = [:]
     private var lastIOTime = Date()
+    private var tick: UInt64 = 0          // sampling tick: drives the GPU/disk/net throttle and swap cache
+    private var swapCache = 0.0           // cached swap usage; the sysctl only runs every 5 ticks
     private var timer: Timer?
 
     init() {
@@ -92,7 +94,10 @@ final class Monitor: ObservableObject {
     }
 
     func sample() {
-        sampleCPU(); sampleGPU(); sampleMemory()
+        // CPU, memory and chip temps stay on the 1 s tick; GPU/disk/network and the swap sysctl
+        // run every 5th tick (~5 s) to keep the app's CPU use near Activity Monitor's.
+        tick &+= 1
+        sampleCPU(); sampleMemory()
         if !tempBusy {
             tempBusy = true
             tempQ.async { [weak self] in
@@ -100,8 +105,10 @@ final class Monitor: ObservableObject {
                 DispatchQueue.main.async { guard let self else { return }; if self.chipC != t { self.chipC = t }; self.tempBusy = false }
             }
         }
-        let now = Date(); let dt = max(now.timeIntervalSince(lastIOTime), 0.1); lastIOTime = now
-        sampleDisks(dt); sampleNet(dt)
+        if tick % 5 == 0 {
+            let now = Date(); let dt = max(now.timeIntervalSince(lastIOTime), 0.1); lastIOTime = now
+            sampleGPU(); sampleDisks(dt); sampleNet(dt)
+        }
     }
 
     static func push(_ arr: [Double]?, _ v: Double) -> [Double] {
@@ -122,8 +129,11 @@ final class Monitor: ObservableObject {
         memCompressed = Double(st.compressor_page_count) * page
         memCached = Double(st.external_page_count &+ st.purgeable_count) * page
         memFree = Double(st.free_count) * page
-        var sw = xsw_usage(); var sz = MemoryLayout<xsw_usage>.size
-        if sysctlbyname("vm.swapusage", &sw, &sz, nil, 0) == 0 { swapUsed = Double(sw.xsu_used) / 1_073_741_824 }
+        // The vm.swapusage sysctl only runs every 5th tick; between ticks the cached value is used.
+        if tick % 5 == 0 {
+            var sw = xsw_usage(); var sz = MemoryLayout<xsw_usage>.size
+            if sysctlbyname("vm.swapusage", &sw, &sz, nil, 0) == 0 { swapUsed = Double(sw.xsu_used) / 1_073_741_824; swapCache = swapUsed }
+        } else { swapUsed = swapCache }
         let used = memApp + memWired + memCompressed
         let gpu = min(gpuMemGB, used)
         memGPU.removeFirst(); memGPU.append(gpu)
@@ -286,8 +296,9 @@ struct ChartCanvas: View {
             ctx.fill(clip, with: .color(.black.opacity(0.85)))
             ctx.clip(to: clip)
             if grid {
+                // Three grid lines instead of four: one fewer stroke path per chart.
                 var gp = Path()
-                for f in stride(from: 0.25, to: 1.0, by: 0.25) { gp.move(to: CGPoint(x: 0, y: h * f)); gp.addLine(to: CGPoint(x: w, y: h * f)) }
+                for f in stride(from: 0.33, to: 1.0, by: 0.33) { gp.move(to: CGPoint(x: 0, y: h * f)); gp.addLine(to: CGPoint(x: w, y: h * f)) }
                 ctx.stroke(gp, with: .color(.white.opacity(0.1)), lineWidth: 0.5)
             }
             for l in layers where !l.data.isEmpty {
