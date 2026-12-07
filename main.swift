@@ -37,8 +37,17 @@ final class Monitor: ObservableObject {
     let totalMemGB: Double = { var v: UInt64 = 0; var s = MemoryLayout<UInt64>.size
         sysctlbyname("hw.memsize", &v, &s, nil, 0); return Double(v) / 1_073_741_824 }()
     @Published var gpuCores = 0
-    let pCores = sysctlInt("hw.perflevel0.logicalcpu")
-    let eCores = sysctlInt("hw.perflevel1.logicalcpu")
+    /// Core types as macOS names them (hw.perflevelN), fastest first: Super + Performance on M5 Pro/Max,
+    /// Performance + Efficiency on earlier chips. CPU numbers run slowest type first.
+    let coreTiers: [(name: String, count: Int)] = (0..<max(1, sysctlInt("hw.nperflevels"))).map { l in
+        (sysctlString("hw.perflevel\(l).name") ?? "Level \(l)", sysctlInt("hw.perflevel\(l).logicalcpu"))
+    }
+    /// The core type of CPU number i.
+    func coreTier(_ i: Int) -> String {
+        var first = 0
+        for t in coreTiers.reversed() { if i < first + t.count { return t.name }; first += t.count }
+        return coreTiers.first?.name ?? ""
+    }
     let gpuKeys = ["Device Utilization %", "Renderer Utilization %", "Tiler Utilization %"]
     private var prevTicks: [[UInt32]] = []
     private let chipTemp = ChipTemp()
@@ -73,6 +82,13 @@ final class Monitor: ObservableObject {
     static func sysctlInt(_ name: String) -> Int {
         var v: Int32 = 0; var s = MemoryLayout<Int32>.size
         return sysctlbyname(name, &v, &s, nil, 0) == 0 ? Int(v) : 0
+    }
+
+    static func sysctlString(_ name: String) -> String? {
+        var s = 0
+        guard sysctlbyname(name, nil, &s, nil, 0) == 0, s > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: s)
+        return sysctlbyname(name, &buf, &s, nil, 0) == 0 ? String(cString: buf) : nil
     }
 
     func sample() {
@@ -380,7 +396,10 @@ struct SidebarDrop: DropDelegate {
 }
 
 final class GraphUI: ObservableObject {
-    @Published var selected: [String] = ["CPU"]   // shown top-to-bottom in sidebar order
+    @Published var selected: [String] = {   // startup default, remembered across launches; defaults to all sections
+        let saved = UserDefaults.standard.stringArray(forKey: "defaultStart") ?? GraphUI.all
+        return saved.filter(GraphUI.all.contains) + GraphUI.all.filter { !saved.contains($0) }
+    }()   // shown top-to-bottom in sidebar order
     var anchor = "CPU"                             // for shift-click ranges
     var dragging: String?                          // sidebar item currently being dragged
     /// Starts a drag and clears it once the mouse is released anywhere (even outside the sidebar).
@@ -405,6 +424,12 @@ final class GraphUI: ObservableObject {
         o.remove(at: from)
         o.insert(item, at: o.firstIndex(of: target).map { from <= $0 ? $0 + 1 : $0 } ?? o.count)
         order = o
+    }
+    /// Chooses the startup default and remembers it across launches.
+    func setDefault(_ secs: [String]) {
+        guard let o = Optional(order) else { return }
+        selected = o.filter(secs.contains)
+        UserDefaults.standard.set(secs, forKey: "defaultStart")
     }
 }
 
@@ -436,6 +461,13 @@ struct ContentView: View {
                         .padding(.vertical, 6).padding(.horizontal, 8)
                         .background(RoundedRectangle(cornerRadius: 6).fill(allOn ? Color.accentColor.opacity(0.25) : .clear))
                         .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                // "Default": settings config menu that chooses the startup view and remembers it across launches.
+                Menu("Default") {
+                    Button { ui.setDefault(GraphUI.all) } label: { Text("All") }
+                    ForEach(GraphUI.all, id: \.self) { name in
+                        Button { ui.setDefault([name]) } label: { Text(name) }
+                    }
                 }.buttonStyle(.plain)
                 Spacer()
             }.frame(width: 130).padding(.top, 12).padding(.horizontal, 6)
@@ -471,13 +503,18 @@ struct ContentView: View {
         ui.selected = order.filter(sel.contains)
     }
 
+    /// Per-core graph color by core type; unknown names get gray.
+    static func coreColor(_ tier: String) -> Color {
+        switch tier { case "Super": return .pink; case "Performance": return .orange; case "Efficiency": return .green; default: return .gray }
+    }
+
     var cpuSection: some View {
         let avg = m.cpu.isEmpty ? 0 : m.cpu.map { $0.last ?? 0 }.reduce(0, +) / Double(m.cpu.count)
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("CPU").font(.title2.bold())
                 HStack(spacing: 0) {
-                    Text("\(m.cpu.count) cores · \(m.pCores)P + \(m.eCores)E · ")
+                    Text("\(m.cpu.count) cores · \(m.coreTiers.map { "\($0.count) \($0.name)" }.joined(separator: " + ")) · ")
                     FixedText("avg \(Int(avg * 100))%", "avg 100%", alignment: .leading)
                     if let c = m.chipC { FixedText(" · chip \(Int(c.rounded()))°C", " · chip 100°C", alignment: .leading) }
                 }.foregroundStyle(.secondary).monospacedDigit()
@@ -500,8 +537,8 @@ struct ContentView: View {
             } else {
                 LazyVGrid(columns: cols, spacing: 10) {
                     ForEach(m.cpu.indices, id: \.self) { i in
-                        let isE = i < m.eCores
-                        Graph(title: "Core \(i) \(isE ? "(E)" : "(P)")", data: m.cpu[i], color: isE ? .green : .orange)
+                        let tier = m.coreTier(i)
+                        Graph(title: "Core \(i) (\(tier.prefix(1)))", data: m.cpu[i], color: Self.coreColor(tier))
                     }
                 }
             }
