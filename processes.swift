@@ -9,7 +9,7 @@ struct ProcRow: Identifiable {
     var name = "", user = ""
     var cpu = 0.0          // % of one core
     var cpuTime = 0.0      // seconds
-    var threads = 0
+    var threads: Int? = nil
     var wakeups = 0.0      // idle wake-ups / sec
     var gpu = 0.0          // % of GPU time
     var mem = 0.0          // bytes (physical footprint)
@@ -27,6 +27,7 @@ final class ProcMonitor: ObservableObject {
     @Published var rows: [ProcRow] = []
     @Published var unreadable = 0
     @Published var threadCount = 0
+    @Published var systemThreadCount: Int?
     @Published var powerHist: [Double] = Array(repeating: 0, count: Monitor.historyLen)
     /// Sampling only runs while the Processes tab is visible.
     var active = false { didSet { if active && !oldValue { kick(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.kick() } } } }
@@ -61,16 +62,23 @@ final class ProcMonitor: ObservableObject {
 
     private func gpuTimes() -> [Int32: UInt64] {
         var out: [Int32: UInt64] = [:]
-        var iter: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXDeviceUserClient"), &iter) == KERN_SUCCESS else { return out }
-        defer { IOObjectRelease(iter) }
-        while case let s = IOIteratorNext(iter), s != 0 {
-            defer { IOObjectRelease(s) }
-            guard let creator = IORegistryEntryCreateCFProperty(s, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
-                  creator.hasPrefix("pid "),
-                  let pid = Int32(creator.dropFirst(4).prefix { $0.isNumber }) else { continue }
-            if let usage = IORegistryEntryCreateCFProperty(s, "AppUsage" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [[String: Any]] {
-                for u in usage { out[pid, default: 0] += (u["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0 }
+        var accelerators: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &accelerators) == KERN_SUCCESS else { return out }
+        defer { IOObjectRelease(accelerators) }
+        while case let accelerator = IOIteratorNext(accelerators), accelerator != 0 {
+            defer { IOObjectRelease(accelerator) }
+            // GPU user clients are unregistered services attached to the accelerator.
+            var clients: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(clients) }
+            while case let s = IOIteratorNext(clients), s != 0 {
+                defer { IOObjectRelease(s) }
+                guard let creator = IORegistryEntryCreateCFProperty(s, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+                      creator.hasPrefix("pid "),
+                      let pid = Int32(creator.dropFirst(4).prefix { $0.isNumber }) else { continue }
+                if let usage = IORegistryEntryCreateCFProperty(s, "AppUsage" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [[String: Any]] {
+                    for u in usage { out[pid, default: 0] += (u["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0 }
+                }
             }
         }
         return out
@@ -159,6 +167,35 @@ final class ProcMonitor: ObservableObject {
         userNames[uid] = n; return n
     }
 
+    private var nextThreadSample: TimeInterval = 0
+    private var lastSystemThreadCount: Int?
+
+    private func sampleSystemThreadCount() -> Int? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now < nextThreadSample { return lastSystemThreadCount }
+        nextThreadSample = now + 10
+
+        // macOS top can count threads in tasks that Core Monitor cannot inspect.
+        let command = Process()
+        command.executableURL = URL(fileURLWithPath: "/usr/bin/top")
+        command.arguments = ["-l", "1", "-n", "0"]
+        command.environment = ["LC_ALL": "C"]
+        let output = Pipe()
+        command.standardOutput = output
+        command.standardError = FileHandle.nullDevice
+        lastSystemThreadCount = nil
+        do { try command.run() } catch { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        command.waitUntilExit()
+        guard command.terminationStatus == 0,
+              let summary = String(decoding: data, as: UTF8.self).split(separator: "\n").first else { return nil }
+        let words = summary.split(whereSeparator: \.isWhitespace)
+        if let index = words.firstIndex(of: "threads"), index > 0 {
+            lastSystemThreadCount = Int(words[index - 1].replacingOccurrences(of: ",", with: ""))
+        }
+        return lastSystemThreadCount
+    }
+
     private func sample() {
         let now = Date(); let dt = max(now.timeIntervalSince(lastTime), 0.25); lastTime = now
         let n = proc_listallpids(nil, 0)
@@ -181,15 +218,21 @@ final class ProcMonitor: ObservableObject {
         var bad = 0, threads = 0, watts = 0.0
         var newPrev: [Int32: Prev] = [:]
         var nameBuf = [CChar](repeating: 0, count: 256)
+        var pathBuf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let pidSet = Set(pids.prefix(got))
         for pid in pids.prefix(got) where pid > 0 {
-            proc_name(pid, &nameBuf, 256)
             var row = ProcRow(id: pid)
-            row.name = String(cString: nameBuf); if row.name.isEmpty { row.name = "pid \(pid)" }
+            if proc_name(pid, &nameBuf, UInt32(nameBuf.count)) > 0 {
+                row.name = String(cString: nameBuf)
+            } else if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
+                row.name = URL(fileURLWithPath: String(cString: pathBuf)).lastPathComponent
+            } else {
+                row.name = "pid \(pid)"
+            }
             var sbi = proc_bsdshortinfo()
             if proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &sbi, Int32(MemoryLayout<proc_bsdshortinfo>.size)) > 0 { row.user = userName(sbi.pbsi_uid) }
             var ti = proc_taskinfo()
-            if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, Int32(MemoryLayout<proc_taskinfo>.size)) > 0 { row.threads = Int(ti.pti_threadnum); threads += row.threads }
+            if proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, Int32(MemoryLayout<proc_taskinfo>.size)) > 0 { row.threads = Int(ti.pti_threadnum); threads += Int(ti.pti_threadnum) }
             var ru = rusage_info_v6()
             let ok = withUnsafeMutablePointer(to: &ru) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V6, $0) }
@@ -229,8 +272,9 @@ final class ProcMonitor: ObservableObject {
         prevDisk = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, ($0.diskReadTotal, $0.diskWriteTotal)) })
         let hadPrev = !prev.isEmpty
         prev = newPrev; prevGPU = gpu; prevNet = net
+        let systemThreads = sampleSystemThreadCount()
         DispatchQueue.main.async {
-            self.rows = rows; self.unreadable = bad; if self.netGroups != groups { self.netGroups = groups }; self.threadCount = threads
+            self.rows = rows; self.unreadable = bad; if self.netGroups != groups { self.netGroups = groups }; self.threadCount = threads; self.systemThreadCount = systemThreads
             if hadPrev { self.powerHist = Monitor.push(self.powerHist, watts) }
             self.busy = false
         }
@@ -299,7 +343,7 @@ struct ProcCol {
     static let pid = ProcCol("pid", "PID", 60, \.id) { "\($0.id)" }
     static let user = ProcCol("user", "User", 100, numeric: false, \.user) { $0.user }
     static let cpu = ProcCol("cpu", "% CPU", 65, \.cpu) { String(format: "%.1f", $0.cpu) }
-    static let threads = ProcCol("threads", "Threads", 65, \.threads) { "\($0.threads)" }
+    static let threads = ProcCol("threads", "Threads", 65, value: { Double($0.threads ?? -1) }) { $0 < 0 ? "–" : String(Int($0)) }
     static let wake = ProcCol("wake", "Idle Wake Ups", 100, \.wakeups) { String(format: "%.0f", $0.wakeups) }
     static func columns(_ t: ProcTab, groups: [String] = []) -> [ProcCol] {
         switch t {
@@ -484,7 +528,7 @@ struct ProcSummary: View {
             stat("System:", String(format: "%.2f%%", s * 100), .red)
             stat("User:", String(format: "%.2f%%", u * 100), .blue)
             stat("Idle:", String(format: "%.2f%%", max(1 - s - u, 0) * 100))
-            stat("Threads:", "\(pm.threadCount)")
+            stat(pm.systemThreadCount == nil ? "Readable threads:" : "Threads:", "\(pm.systemThreadCount ?? pm.threadCount)")
             stat("Processes:", "\(pm.rows.count)")
         case .memory:
             let used = m.memApp + m.memWired + m.memCompressed
@@ -501,16 +545,16 @@ struct ProcSummary: View {
             stat("Chip temp:", m.chipC.map { "\(Int($0.rounded())) °C" } ?? "–")
         case .disk:
             let r = sum(m.disks.map { $0.read }), w = sum(m.disks.map { $0.write })
-            stat("Reads/sec:", fmtRate(r.last ?? 0), .blue)
-            stat("Writes/sec:", fmtRate(w.last ?? 0), .red)
-            stat("Data read (procs):", fmtBytes(pm.rows.reduce(0) { $0 + $1.diskReadTotal }))
-            stat("Data written (procs):", fmtBytes(pm.rows.reduce(0) { $0 + $1.diskWriteTotal }))
+            stat("Read bytes/sec:", fmtRate(r.last ?? 0), .blue)
+            stat("Written bytes/sec:", fmtRate(w.last ?? 0), .red)
+            stat("Data read:", fmtBytes(Double(m.diskBytes.read)))
+            stat("Data written:", fmtBytes(Double(m.diskBytes.written)))
         case .network:
             let d = sum(m.nets.map { $0.down }), u = sum(m.nets.map { $0.up })
             stat("Data received/sec:", fmtRate(d.last ?? 0), .blue)
             stat("Data sent/sec:", fmtRate(u.last ?? 0), .red)
-            stat("Data received (procs):", fmtBytes(pm.rows.reduce(0) { $0 + $1.netInTotal }))
-            stat("Data sent (procs):", fmtBytes(pm.rows.reduce(0) { $0 + $1.netOutTotal }))
+            stat("Data received:", fmtBytes(Double(m.networkBytes.received)))
+            stat("Data sent:", fmtBytes(Double(m.networkBytes.sent)))
         }
     }
     /// The matching graphs from the Graphs page (reused directly so the two stay identical).

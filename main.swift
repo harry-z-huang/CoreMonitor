@@ -67,6 +67,8 @@ final class Monitor: ObservableObject {
     // name -> (read history, write history) in bytes/sec
     @Published var disks: [(name: String, read: [Double], write: [Double])] = []
     @Published var nets: [(name: String, label: String, down: [Double], up: [Double])] = []
+    private(set) var diskBytes: (read: UInt64, written: UInt64) = (0, 0)
+    private(set) var networkBytes: (received: UInt64, sent: UInt64) = (0, 0)
     private let netNames = NetNames()
     private var prevDisk: [String: (UInt64, UInt64)] = [:]
     private var prevNet: [String: (UInt64, UInt64)] = [:]
@@ -166,29 +168,45 @@ final class Monitor: ObservableObject {
                 if r < p.0 { rr = 0 }; if w < p.1 { ww = 0 } }
             out.append((n, Self.push(old?.read, rr), Self.push(old?.write, ww)))
         }
+        diskBytes = seen.values.reduce(into: (0, 0)) { $0.0 += $1.0; $0.1 += $1.1 }
         prevDisk = seen; disks = out
     }
 
     private func sampleNet(_ dt: Double) {
-        var ifap: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifap) == 0, let first = ifap else { return }
-        defer { freeifaddrs(ifap) }
+        var mib = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var size = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: size)
+        let result = buffer.withUnsafeMutableBytes {
+            sysctl(&mib, u_int(mib.count), $0.baseAddress, &size, nil, 0)
+        }
+        guard result == 0 else { return }
+
         let skip = ["lo", "gif", "stf", "anpi", "ap", "awdl", "llw", "bridge"]
-        var seen: [String: (UInt64, UInt64)] = [:]; var order: [String] = []
-        var p: UnsafeMutablePointer<ifaddrs>? = first
-        while let ifa = p {
-            defer { p = ifa.pointee.ifa_next }
-            guard let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
-                  (ifa.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
-                  let data = ifa.pointee.ifa_data?.assumingMemoryBound(to: if_data.self) else { continue }
-            let name = String(cString: ifa.pointee.ifa_name)
-            if skip.contains(where: { name.hasPrefix($0) }) { continue }
-            let i = UInt64(data.pointee.ifi_ibytes), o = UInt64(data.pointee.ifi_obytes)
-            if i == 0 && o == 0 { continue }
-            // macOS keeps several idle utun tunnels (iCloud Private Relay, Continuity, VPN clients);
-            // hide them unless they've actually carried traffic.
-            if name.hasPrefix("utun") && i + o < 1_000_000 { continue }
-            seen[name] = (i, o); order.append(name)
+        var seen: [String: (UInt64, UInt64)] = [:]
+        var order: [String] = []
+        buffer.withUnsafeBytes { bytes in
+            var offset = 0
+            var nameBuffer = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+            while offset + 4 <= size {
+                let length = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+                guard length >= 4, length <= size - offset else { break }
+                let start = offset
+                offset += length
+                guard bytes[start + 3] == UInt8(RTM_IFINFO2),
+                      length >= MemoryLayout<if_msghdr2>.size else { continue }
+                let info = bytes.loadUnaligned(fromByteOffset: start, as: if_msghdr2.self)
+                guard (info.ifm_flags & IFF_UP) != 0,
+                      if_indextoname(UInt32(info.ifm_index), &nameBuffer) != nil else { continue }
+                let name = String(cString: nameBuffer)
+                if skip.contains(where: { name.hasPrefix($0) }) { continue }
+                let received = info.ifm_data.ifi_ibytes
+                let sent = info.ifm_data.ifi_obytes
+                if received == 0 && sent == 0 { continue }
+                if name.hasPrefix("utun") && received + sent < 1_000_000 { continue }
+                seen[name] = (received, sent)
+                order.append(name)
+            }
         }
         var out: [(name: String, label: String, down: [Double], up: [Double])] = []
         for n in order {
@@ -196,12 +214,12 @@ final class Monitor: ObservableObject {
             let old = nets.first { $0.name == n }
             var di = 0.0, uo = 0.0
             if let pr = prevNet[n] {
-                // counters are 32-bit and wrap; &- on UInt32 handles it
-                di = Double(UInt32(truncatingIfNeeded: i) &- UInt32(truncatingIfNeeded: pr.0)) / dt
-                uo = Double(UInt32(truncatingIfNeeded: o) &- UInt32(truncatingIfNeeded: pr.1)) / dt
+                if i >= pr.0 { di = Double(i - pr.0) / dt }
+                if o >= pr.1 { uo = Double(o - pr.1) / dt }
             }
             out.append((n, netNames.label(n), Self.push(old?.down, di), Self.push(old?.up, uo)))
         }
+        networkBytes = seen.values.reduce(into: (0, 0)) { $0.0 += $1.0; $0.1 += $1.1 }
         prevNet = seen; nets = out
     }
 
